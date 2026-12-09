@@ -4,6 +4,7 @@ extends Control
 const Layers = preload("res://layers.gd")
 
 var paint: Dictionary
+var paint_opacity := 100.0
 var settings: Dictionary = {}
 var value := 0.0
 var fill_frame := false
@@ -49,18 +50,28 @@ func draw_frame() -> void:
 	var unit := minf(settings.width, settings.height) / 100.0
 	var layers: Array = settings.layers if settings.has("layers") else Layers.defaults(settings.kind)
 	for layer in layers:
-		if not layer.visible or layer.opacity == 0:
+		if not layer.visible:
+			continue
+		var pose := Layers.pose(layer, value)
+		if pose.opacity <= 0.0:
 			continue
 		paint = layer
-		var offset := Vector2(layer.x, layer.y) + Vector2(layer.travel_x, layer.travel_y) * value
-		surface.draw_set_transform(frame_clip.size / 2.0 + offset * scale_factor,
-			deg_to_rad(layer.rotation + layer.turn * value),
-			Vector2.ONE * unit * scale_factor * layer.scale / 100.0)
-		draw_layer(layer.role)
+		paint_opacity = pose.opacity
+		var offset := Vector2(pose.x, pose.y)
+		var pixels: float = scale_factor * pose.scale / 100.0
+		var origin := frame_clip.size / 2.0 + offset * scale_factor
+		if layer.role == "image":
+			var pivot := Vector2(layer.pivot_x, layer.pivot_y)
+			var texture: ImageTexture = layer.texture
+			surface.draw_set_transform(origin + pivot * scale_factor, deg_to_rad(pose.rotation), Vector2.ONE * pixels)
+			surface.draw_texture(texture, -texture.get_size() / 2.0 - pivot, tone(Color.WHITE))
+		else:
+			surface.draw_set_transform(origin, deg_to_rad(pose.rotation), Vector2.ONE * unit * pixels)
+			draw_layer(layer.role)
 
 func tone(base: Color) -> Color:
 	var color: Color = paint.color if paint.custom_color else base
-	color.a *= paint.opacity / 100.0
+	color.a *= paint_opacity / 100.0
 	return color
 
 func rounded(rect: Rect2, radius: int, color: Color, border: Color = Color.TRANSPARENT) -> void:
