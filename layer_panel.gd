@@ -1,10 +1,13 @@
 extends VBoxContainer
 
 signal artwork_changed
+signal selection_changed(layer: Dictionary)
+signal edit_recorded(key: String)
+signal png_requested
 signal reset_requested
 
 const Layers = preload("res://layers.gd")
-const MAX_LAYERS := 32
+const MAX_LAYERS := Layers.MAX_LAYERS
 
 var layers: Array[Dictionary]
 var selected := -1
@@ -20,6 +23,7 @@ var back_button: Button
 var duplicate_button: Button
 var delete_button: Button
 var add_menu: MenuButton
+var pivot_fields: HBoxContainer
 var reset_dialog: ConfirmationDialog
 
 func _ready() -> void:
@@ -41,7 +45,13 @@ func _ready() -> void:
 	toolbar.add_child(add_menu)
 	for shape in ["Circle", "Rectangle", "Line"]:
 		add_menu.get_popup().add_item(shape)
-	add_menu.get_popup().id_pressed.connect(add_shape)
+	add_menu.get_popup().add_separator()
+	add_menu.get_popup().add_item("Import PNG…", 10)
+	add_menu.get_popup().id_pressed.connect(func(id: int):
+		if id == 10:
+			png_requested.emit()
+		else:
+			add_shape(id))
 	front_button = action(toolbar, "↑", "Bring forward", move_layer.bind(1))
 	back_button = action(toolbar, "↓", "Send backward", move_layer.bind(-1))
 	duplicate_button = action(toolbar, "⧉", "Duplicate selected layer", duplicate_layer)
@@ -72,6 +82,9 @@ func _ready() -> void:
 	number(offset, "X offset (px)", "x", -1024, 1024)
 	number(offset, "Y offset (px)", "y", -1024, 1024)
 	number(properties, "Rotation (°)", "rotation", -360, 360)
+	pivot_fields = pair()
+	number(pivot_fields, "Pivot X (px)", "pivot_x", -2048, 2048)
+	number(pivot_fields, "Pivot Y (px)", "pivot_y", -2048, 2048)
 	var motion := Label.new()
 	motion.text = "MOTION OVER FRAME RANGE"
 	motion.add_theme_font_size_override("font_size", 12)
@@ -124,9 +137,9 @@ func number(parent: Node, caption: String, key: String, minimum: int, maximum: i
 	column.add_child(field)
 	numeric_fields[key] = field
 
-func show_stack(stack: Array[Dictionary]) -> void:
+func show_stack(stack: Array[Dictionary], index: int = -1) -> void:
 	layers = stack
-	select(layers.size() - 1)
+	select(clampi(index if index >= 0 else layers.size() - 1, -1, layers.size() - 1))
 
 func select(index: int) -> void:
 	selected = index
@@ -139,6 +152,7 @@ func select(index: int) -> void:
 	duplicate_button.disabled = not has_selection or add_menu.disabled
 	delete_button.disabled = not has_selection
 	if not has_selection:
+		selection_changed.emit({})
 		return
 	var layer := layers[selected]
 	name_field.text = layer.name
@@ -147,7 +161,9 @@ func select(index: int) -> void:
 	color_picker.color = layer.color
 	color_picker.disabled = not layer.custom_color
 	for key in numeric_fields:
-		numeric_fields[key].set_value_no_signal(layer[key])
+		numeric_fields[key].set_value_no_signal(layer.get(key, 0))
+	pivot_fields.visible = layer.role == "image"
+	selection_changed.emit(layer)
 
 func item_text(layer: Dictionary) -> String:
 	var label: String = layer.name if not layer.name.strip_edges().is_empty() else "Untitled layer"
@@ -164,6 +180,8 @@ func rebuild_list() -> void:
 func rename_layer(new_name: String) -> void:
 	layers[selected].name = new_name
 	list.set_item_text(layers.size() - 1 - selected, item_text(layers[selected]))
+	selection_changed.emit(layers[selected])
+	edit_recorded.emit("layer_name")
 
 func update_layer(key: String, value: Variant) -> void:
 	layers[selected][key] = value
@@ -171,12 +189,24 @@ func update_layer(key: String, value: Variant) -> void:
 		list.set_item_text(layers.size() - 1 - selected, item_text(layers[selected]))
 	if key == "custom_color":
 		color_picker.disabled = not value
+	edit_recorded.emit("layer_" + key)
 	artwork_changed.emit()
 
 func add_shape(id: int) -> void:
 	var shape: String = ["Circle", "Rectangle", "Line"][id]
-	layers.insert(selected + 1, Layers.make(shape, shape.to_lower()))
+	insert_layer(Layers.make(shape, shape.to_lower()))
+
+func add_image(label: String, texture: ImageTexture) -> void:
+	var layer := Layers.make(label.left(40), "image")
+	layer.texture = texture
+	insert_layer(layer)
+
+func insert_layer(layer: Dictionary) -> void:
+	if layers.size() >= MAX_LAYERS:
+		return
+	layers.insert(selected + 1, layer)
 	select(selected + 1)
+	edit_recorded.emit("")
 	artwork_changed.emit()
 
 func move_layer(direction: int) -> void:
@@ -184,16 +214,19 @@ func move_layer(direction: int) -> void:
 	var layer := layers.pop_at(selected) as Dictionary
 	layers.insert(target, layer)
 	select(target)
+	edit_recorded.emit("")
 	artwork_changed.emit()
 
 func duplicate_layer() -> void:
-	var copy := layers[selected].duplicate()
+	var copy := layers[selected].duplicate(true)
 	copy.name = (copy.name + " copy").left(40)
 	layers.insert(selected + 1, copy)
 	select(selected + 1)
+	edit_recorded.emit("")
 	artwork_changed.emit()
 
 func delete_layer() -> void:
 	layers.remove_at(selected)
 	select(mini(selected, layers.size() - 1))
+	edit_recorded.emit("")
 	artwork_changed.emit()

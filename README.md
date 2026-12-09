@@ -23,7 +23,22 @@ Each cell uses the configured frame dimensions with no gutters. Vertical strips 
 
 Open the **Layers** tab in the inspector. Each control starts with a stack of editable parts. The top of the list draws in front. Select a layer to rename it, hide it, override its color, or change its opacity, scale, position, and rotation. Use the arrows to change draw order or **Add** to insert a circle, rectangle, or line above the selection.
 
-X/Y travel and extra rotation are added over the control's value range, so they also follow reverse frame order. Positive X moves right, positive Y moves down, and positive rotation turns clockwise. Each control keeps its own stack while the app is open. **Restore default layers** resets the selected control.
+X/Y travel and extra rotation are added over the control's value range, so they also follow reverse frame order. Positive X moves right, positive Y moves down, and positive rotation turns clockwise. Each control keeps its own stack in the project. **Restore default layers** resets the selected control.
+
+## Save and reuse your work
+
+Use **Project → Save** to write a `.filmstrip` file with every control stack, keyframe, imported image, and export setting. Use **Open** to resume work or **Recover autosave** to restore the latest automatic checkpoint. The toolbar and Ctrl/Cmd+Z or Ctrl/Cmd+Shift+Z provide undo and redo. Asterisks in the window title mark unsaved changes.
+
+Choose **Layers → Add → Import PNG** to embed artwork as a layer. Images start at their native pixel size, centered within the frame. Pivot X and Y set the rotation and scale origin relative to the image center in pixels. Positive X moves the pivot right and positive Y moves it down.
+
+## Keyframe a layer
+
+1. Select a layer and open **Keyframes**.
+2. Scrub to a frame and choose **+ Key at playhead**. Edit the layer's position, rotation, scale, and opacity at that point.
+3. Add more keys or select a diamond to edit an existing key. Change **Key position (%)** to move it, or choose how it interpolates to the next key.
+4. Scrub or play the filmstrip to check the result, then export as usual.
+
+Keys are attached to percentages of the control range. Changing the frame count resamples the same motion, and reversing the filmstrip reverses its sampled order. The layer's base settings and simple travel supply any missing endpoints.
 
 ## Build a standalone executable
 

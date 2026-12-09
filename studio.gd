@@ -3,6 +3,10 @@ extends Control
 const Artwork = preload("res://artwork.gd")
 const Layers = preload("res://layers.gd")
 const LayerPanel = preload("res://layer_panel.gd")
+const KeyframePanel = preload("res://keyframe_panel.gd")
+const StudioProject = preload("res://studio_project.gd")
+const AUTOSAVE := "user://filmstrip-recovery.filmstrip"
+const HISTORY_LIMIT := 80
 const Stage = preload("res://stage.gd")
 const TYPES = ["Knob", "Slider", "Fader", "Meter", "Button", "Toggle"]
 const DESCRIPTIONS = ["Rotary control", "Horizontal track", "Vertical track", "LED level", "Momentary control", "Two-state switch"]
@@ -16,6 +20,25 @@ var config := {"kind": 0, "width": 128, "height": 128, "frames": 61, "sweep": 27
 	"accent": Color("#70efd2"), "body": Color("#323c50"), "transparent": true, "layout": 0, "reverse": false}
 var layer_stacks: Array = []
 var layer_panel: VBoxContainer
+var keyframe_panel: VBoxContainer
+var inspector_fields: Dictionary = {}
+var project_path := ""
+var autosave_timer: Timer
+var open_project_dialog: FileDialog
+var save_project_dialog: FileDialog
+var import_dialog: FileDialog
+var discard_dialog: ConfirmationDialog
+var undo_button: Button
+var redo_button: Button
+var undo_stack: Array[Dictionary] = []
+var redo_stack: Array[Dictionary] = []
+var blank_project: Dictionary
+var current_edit: Dictionary
+var saved_edit: Dictionary
+var pending_path := ""
+var last_edit_key := ""
+var last_edit_time := 0
+
 var frame_counts := [61, 61, 61, 17, 2, 2]
 var frame_index := 39
 var playing := false
@@ -43,12 +66,23 @@ var export_button: Button
 
 func _ready() -> void:
 	get_window().min_size = Vector2i(940, 720)
+	get_tree().auto_accept_quit = false
 	theme = make_theme()
 	for kind in TYPES.size():
 		layer_stacks.append(Layers.defaults(kind))
 	config.layers = layer_stacks[0]
 	build()
+	current_edit = capture_document()
+	blank_project = current_edit
+	saved_edit = current_edit
+	refresh_history_buttons()
 	refresh()
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST:
+		if not records_match(current_edit, saved_edit) and autosave_project() != OK:
+			return
+		get_tree().quit()
 
 func card(color: Color, border: Color = EDGE, radius: int = 10, padding: int = 0) -> StyleBoxFlat:
 	var style := StyleBoxFlat.new()
@@ -137,6 +171,7 @@ func build() -> void:
 	brand.add_child(caption("Filmstrip Studio", 22))
 	brand.add_child(caption("UI sprite sheet generator", 12, MUTED))
 	spacer(header)
+	build_project_toolbar(header)
 	export_button = Button.new()
 	export_button.text = "↓  Export PNG"
 	export_button.custom_minimum_size = Vector2(138, 42)
@@ -274,6 +309,7 @@ func number(parent: Node, label: String, key: String, minimum: int, maximum: int
 	field.max_value = maximum
 	field.value = config[key]
 	field.value_changed.connect(func(value: float): change(key, int(value)))
+	inspector_fields[key] = field
 	group.add_child(field)
 	return field
 
@@ -282,6 +318,7 @@ func checkbox(parent: Node, label: String, key: String) -> CheckButton:
 	field.text = label
 	field.button_pressed = config[key]
 	field.toggled.connect(func(value: bool): change(key, value))
+	inspector_fields[key] = field
 	parent.add_child(field)
 	return field
 
@@ -294,10 +331,11 @@ func color_field(parent: Node, label: String, key: String) -> void:
 	picker.color = config[key]
 	picker.edit_alpha = false
 	picker.color_changed.connect(func(value: Color): change(key, value))
+	inspector_fields[key] = picker
 	group.add_child(picker)
 
 func build_inspector(parent: Node) -> void:
-	var sidebar_scroll := sidebar(parent, 256)
+	var sidebar_scroll := sidebar(parent, 280)
 	var sidebar_card := sidebar_scroll.get_parent()
 	sidebar_card.remove_child(sidebar_scroll)
 	var tabs := TabContainer.new()
@@ -313,6 +351,21 @@ func build_inspector(parent: Node) -> void:
 	layer_scroll.add_child(layer_panel)
 	layer_panel.artwork_changed.connect(refresh)
 	layer_panel.reset_requested.connect(reset_layers)
+	layer_panel.edit_recorded.connect(record_edit)
+	layer_panel.png_requested.connect(func(): import_dialog.popup_centered_ratio(0.75))
+	var keyframe_scroll := ScrollContainer.new()
+	keyframe_scroll.name = "Keyframes"
+	keyframe_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	tabs.add_child(keyframe_scroll)
+	keyframe_panel = KeyframePanel.new()
+	keyframe_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	keyframe_scroll.add_child(keyframe_panel)
+	layer_panel.selection_changed.connect(update_layer_selection)
+	keyframe_panel.seek_requested.connect(seek_control_value)
+	keyframe_panel.changed.connect(func():
+		set_playing(false)
+		record_edit("")
+		refresh())
 	layer_panel.show_stack(config.layers)
 	var column := stack(sidebar_scroll, 9)
 	column.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -335,6 +388,7 @@ func build_inspector(parent: Node) -> void:
 		layout.add_item(option)
 	layout.item_selected.connect(func(index: int): change("layout", index))
 	column.add_child(layout)
+	inspector_fields.layout = layout
 	checkbox(column, "Reverse frame order", "reverse")
 
 func select_type(index: int) -> void:
@@ -343,6 +397,7 @@ func select_type(index: int) -> void:
 		return
 	set_playing(false)
 	config.kind = index
+	current_edit = capture_document()
 	config.layers = layer_stacks[index]
 	layer_panel.show_stack(config.layers)
 	config.frames = frame_counts[index]
@@ -355,6 +410,7 @@ func reset_layers() -> void:
 	layer_stacks[config.kind] = Layers.defaults(config.kind)
 	config.layers = layer_stacks[config.kind]
 	layer_panel.show_stack(config.layers)
+	record_edit("")
 	refresh()
 
 func change(key: String, value: Variant) -> void:
@@ -362,6 +418,7 @@ func change(key: String, value: Variant) -> void:
 	if key == "frames":
 		frame_counts[config.kind] = value
 		frame_index = mini(frame_index, config.frames - 1)
+	record_edit("setting_" + key)
 	refresh()
 
 func normalized(index: int, settings: Dictionary) -> float:
@@ -419,7 +476,9 @@ func show_frame(index: int) -> void:
 		thumbnail_buttons[frame_index].set_pressed_no_signal(false)
 	frame_index = clampi(index, 0, config.frames - 1)
 	scrubber.set_value_no_signal(frame_index)
-	preview.display(config, normalized(frame_index, config))
+	var position := normalized(frame_index, config)
+	preview.display(config, position)
+	keyframe_panel.update_playhead(position)
 	frame_readout.text = "Frame %02d / %02d" % [frame_index + 1, config.frames]
 	if frame_index < thumbnail_buttons.size():
 		thumbnail_buttons[frame_index].set_pressed_no_signal(true)
@@ -497,3 +556,234 @@ func export_png(path: String) -> void:
 	status.text = "Saved " + path.get_file() if error == OK else "Export failed (%s)" % error_string(error)
 	export_button.disabled = false
 	exporting = false
+
+func build_project_toolbar(header: HBoxContainer) -> void:
+	var file := MenuButton.new()
+	file.text = "Project"
+	file.add_theme_stylebox_override("normal", card(Color("#202a3b"), EDGE, 7, 7))
+	file.add_theme_stylebox_override("hover", card(Color("#2a374b"), Color("#465a73"), 7, 7))
+	header.add_child(file)
+	var menu := file.get_popup()
+	for label in ["Open…", "Save", "Save as…", "Recover autosave…", "New project"]:
+		menu.add_item(label)
+	menu.id_pressed.connect(project_action)
+	file.about_to_popup.connect(func(): menu.set_item_disabled(3, not FileAccess.file_exists(AUTOSAVE)))
+	undo_button = toolbar_button(header, "Undo", undo_edit)
+	redo_button = toolbar_button(header, "Redo", redo_edit)
+	for button in [undo_button, redo_button]:
+		button.focus_mode = Control.FOCUS_NONE
+
+	open_project_dialog = file_dialog("Open project", FileDialog.FILE_MODE_OPEN_FILE, "*.filmstrip ; Filmstrip Studio project")
+	open_project_dialog.file_selected.connect(ask_open_project)
+	save_project_dialog = file_dialog("Save project", FileDialog.FILE_MODE_SAVE_FILE, "*.filmstrip ; Filmstrip Studio project")
+	save_project_dialog.file_selected.connect(save_project)
+	import_dialog = file_dialog("Import PNG layer", FileDialog.FILE_MODE_OPEN_FILE, "*.png ; PNG image")
+	import_dialog.file_selected.connect(import_png)
+	discard_dialog = ConfirmationDialog.new()
+	discard_dialog.title = "Switch projects?"
+	discard_dialog.dialog_text = "Discard unsaved changes in the current project?"
+	discard_dialog.ok_button_text = "Discard changes"
+	discard_dialog.confirmed.connect(func(): open_or_create_project(pending_path))
+	add_child(discard_dialog)
+
+	autosave_timer = Timer.new()
+	autosave_timer.one_shot = true
+	autosave_timer.wait_time = 2.0
+	autosave_timer.timeout.connect(autosave_project)
+	add_child(autosave_timer)
+
+func toolbar_button(parent: HBoxContainer, label: String, callback: Callable) -> Button:
+	var button := Button.new()
+	button.text = label
+	button.pressed.connect(callback)
+	parent.add_child(button)
+	return button
+
+func file_dialog(title_text: String, mode: FileDialog.FileMode, filter: String) -> FileDialog:
+	var dialog := FileDialog.new()
+	dialog.title = title_text
+	dialog.file_mode = mode
+	dialog.access = FileDialog.ACCESS_FILESYSTEM
+	dialog.filters = PackedStringArray([filter])
+	dialog.current_dir = OS.get_system_dir(OS.SYSTEM_DIR_DOCUMENTS)
+	add_child(dialog)
+	return dialog
+
+func project_action(id: int) -> void:
+	match id:
+		0: open_project_dialog.popup_centered_ratio(0.75)
+		1:
+			if project_path.is_empty():
+				project_action(2)
+			else:
+				save_project(project_path)
+		2:
+			save_project_dialog.current_file = "Untitled.filmstrip" if project_path.is_empty() else project_path.get_file()
+			save_project_dialog.popup_centered_ratio(0.75)
+		3: ask_open_project(AUTOSAVE)
+		4: ask_open_project("")
+
+func _unhandled_key_input(event: InputEvent) -> void:
+	if not event is InputEventKey or not event.pressed or event.echo or not event.is_command_or_control_pressed():
+		return
+	match event.keycode:
+		KEY_Z:
+			if event.shift_pressed:
+				redo_edit()
+			else:
+				undo_edit()
+		KEY_Y: redo_edit()
+		KEY_S: project_action(2 if event.shift_pressed else 1)
+		KEY_O: project_action(0)
+		KEY_N: project_action(4)
+		_: return
+	get_viewport().set_input_as_handled()
+
+func capture_document() -> Dictionary:
+	var settings := config.duplicate()
+	settings.erase("layers")
+	settings.erase("frames")
+	return {"settings": settings, "stacks": layer_stacks.duplicate(true), "counts": frame_counts.duplicate()}
+
+func records_match(first: Dictionary, second: Dictionary) -> bool:
+	# Control selection is saved for convenience and is independent of document edits.
+	var first_settings: Dictionary = first.settings.duplicate()
+	var second_settings: Dictionary = second.settings.duplicate()
+	first_settings.erase("kind")
+	second_settings.erase("kind")
+	return first_settings == second_settings and first.stacks == second.stacks and first.counts == second.counts
+
+func record_edit(key: String) -> void:
+	var next := capture_document()
+	if records_match(next, current_edit):
+		return
+	var now := Time.get_ticks_msec()
+	if key.is_empty() or key != last_edit_key or now - last_edit_time > 450:
+		undo_stack.append(current_edit)
+		if undo_stack.size() > HISTORY_LIMIT:
+			undo_stack.pop_front()
+	last_edit_key = key
+	last_edit_time = now
+	redo_stack.clear()
+	current_edit = next
+	refresh_history_buttons()
+	autosave_timer.start()
+
+func apply_document(state: Dictionary) -> void:
+	set_playing(false)
+	var previous_kind: int = config.kind
+	var previous_layer: int = layer_panel.selected
+	config = state.settings.duplicate()
+	layer_stacks = state.stacks.duplicate(true)
+	frame_counts.assign(state.counts)
+	config.layers = layer_stacks[config.kind]
+	config.frames = frame_counts[config.kind]
+	frame_count.editable = config.kind < 4
+	layer_panel.show_stack(config.layers, previous_layer if previous_kind == config.kind else -1)
+	for key in inspector_fields:
+		var field: Control = inspector_fields[key]
+		if field is SpinBox:
+			field.set_value_no_signal(config[key])
+		elif field is CheckButton:
+			field.set_pressed_no_signal(config[key])
+		elif field is ColorPickerButton:
+			field.color = config[key]
+		else:
+			field.select(config[key])
+	frame_index = clampi(frame_index, 0, config.frames - 1)
+	current_edit = capture_document()
+	last_edit_key = ""
+	refresh_history_buttons()
+	refresh()
+
+func refresh_history_buttons() -> void:
+	undo_button.disabled = undo_stack.is_empty()
+	redo_button.disabled = redo_stack.is_empty()
+	var label := project_path.get_file() if not project_path.is_empty() else "Untitled"
+	get_window().title = "Filmstrip Studio · " + label + ("" if records_match(current_edit, saved_edit) else " *")
+
+func undo_edit() -> void:
+	if undo_stack.is_empty():
+		return
+	redo_stack.append(current_edit)
+	apply_document(undo_stack.pop_back())
+	autosave_timer.start()
+
+func redo_edit() -> void:
+	if redo_stack.is_empty():
+		return
+	undo_stack.append(current_edit)
+	apply_document(redo_stack.pop_back())
+	autosave_timer.start()
+
+func save_project(path: String) -> void:
+	if path.get_extension().to_lower() != "filmstrip":
+		path += ".filmstrip"
+	var state := capture_document()
+	var result := StudioProject.save_file(path, state)
+	if result != OK:
+		status.text = "Project save failed (%s)" % error_string(result)
+		return
+	project_path = path
+	saved_edit = state
+	last_edit_key = ""
+	refresh_history_buttons()
+	status.text = "Saved project " + path.get_file()
+
+func ask_open_project(path: String) -> void:
+	if records_match(current_edit, saved_edit):
+		open_or_create_project(path)
+	else:
+		pending_path = path
+		discard_dialog.popup_centered()
+
+func open_or_create_project(path: String) -> void:
+	if not path.is_empty():
+		open_project(path)
+		return
+	autosave_timer.stop()
+	undo_stack.clear()
+	redo_stack.clear()
+	project_path = ""
+	frame_index = 39
+	apply_document(blank_project)
+	saved_edit = current_edit
+	refresh_history_buttons()
+	status.text = "New project"
+
+func open_project(path: String) -> void:
+	var state := StudioProject.load_file(path)
+	if state.is_empty():
+		status.text = "Could not open the Filmstrip project."
+		return
+	autosave_timer.stop()
+	undo_stack.clear()
+	redo_stack.clear()
+	project_path = "" if path == AUTOSAVE else path
+	apply_document(state)
+	saved_edit = current_edit if path != AUTOSAVE else blank_project
+	refresh_history_buttons()
+	status.text = "Recovered autosave" if path == AUTOSAVE else "Opened project " + path.get_file()
+
+func autosave_project() -> Error:
+	var result := StudioProject.save_file(AUTOSAVE, capture_document())
+	if result != OK:
+		status.text = "Autosave failed (%s)" % error_string(result)
+	return result
+
+func import_png(path: String) -> void:
+	var texture := StudioProject.read_png(path)
+	if texture == null:
+		status.text = "Unable to import PNG. Maximum size is 2048 × 2048 pixels and 16 MiB."
+		return
+	layer_panel.add_image(path.get_file().get_basename(), texture)
+	status.text = "Imported " + path.get_file()
+
+func update_layer_selection(layer: Dictionary) -> void:
+	if not is_same(layer, keyframe_panel.layer):
+		last_edit_key = ""
+	keyframe_panel.show_layer(layer)
+
+func seek_control_value(position: float) -> void:
+	var output_position := 1.0 - position if config.reverse else position
+	scrub(output_position * (config.frames - 1))
